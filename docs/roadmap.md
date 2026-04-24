@@ -4,7 +4,7 @@ Prioritized by "what's the biggest leap in real usefulness per unit of work."
 
 ## Near-term
 
-**WebSocket live streaming (Alpaca).** `Provider.streamLiveCandles` exists as a method on the interface for exactly this. Implementation is a thin wrapper over Alpaca's `wss://stream.data.alpaca.markets/v2/iex` with a `subscribe` message per symbol. Trade-offs worth capturing: reconnection / backoff, heartbeat handling, and how backpressure from the DB interacts with a push source (buffer + drop-oldest vs. apply pause).
+**Trade-tick aggregation for higher Alpaca timeframes.** Alpaca's WebSocket `bars` stream is 1m only. To get live 5m/15m/1h without REST polling, subscribe to the `trades` stream and aggregate ticks into the desired bucket client-side. Non-trivial correctness work (first tick vs open-time alignment, revision on late ticks); polling is adequate meanwhile.
 
 **Market-calendar awareness for live polling.** During off-hours the service is doing work that will always return "no new candles". Integrate a small calendar (NYSE, NASDAQ, Binance-is-always-open, etc.) per provider so the live loop sleeps through market close. Fixes the cross-DST edge case in gap detection along the way.
 

@@ -40,6 +40,10 @@ class FakeProvider implements Provider {
     return this.candles[0]?.openTime ?? new Date(0);
   }
 
+  supportsStreaming(): boolean {
+    return false;
+  }
+
   streamLiveCandles(_params: StreamLiveCandlesParams): AsyncIterable<Candle> {
     throw new Error('not used');
   }

@@ -6,6 +6,8 @@ import type { CandleRepository } from '../repositories/candle-repository.js';
 import type { IngestionStateRepository } from '../repositories/ingestion-state-repository.js';
 import { abortableSleep } from '../util/sleep.js';
 
+const STREAM_HEARTBEAT_MS = 60_000;
+
 export interface LiveIngestJobOptions {
   readonly provider: Provider;
   readonly candleRepo: CandleRepository;
@@ -38,7 +40,18 @@ export class LiveIngestJob {
   }
 
   async run(signal?: AbortSignal): Promise<void> {
-    this.log.info({ pollIntervalMs: this.options.pollIntervalMs }, 'live ingest: starting');
+    if (this.options.provider.supportsStreaming(this.options.timeframe)) {
+      await this.runStreaming(signal);
+    } else {
+      await this.runPolling(signal);
+    }
+  }
+
+  private async runPolling(signal?: AbortSignal): Promise<void> {
+    this.log.info(
+      { mode: 'polling', pollIntervalMs: this.options.pollIntervalMs },
+      'live ingest: starting',
+    );
     while (!signal?.aborted) {
       try {
         await this.pollOnce(signal);
@@ -49,6 +62,80 @@ export class LiveIngestJob {
       await abortableSleep(this.options.pollIntervalMs, signal);
     }
     this.log.info('live ingest: stopped');
+  }
+
+  private async runStreaming(signal?: AbortSignal): Promise<void> {
+    this.log.info({ mode: 'streaming' }, 'live ingest: starting');
+    let attempt = 0;
+    while (!signal?.aborted) {
+      try {
+        await this.consumeStream(signal);
+        attempt = 0;
+      } catch (err) {
+        if (signal?.aborted) break;
+        attempt += 1;
+        const backoffMs = Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
+        if (isAlpacaConnectionLimitError(err)) {
+          this.log.error(
+            {
+              err,
+              attempt,
+              backoffMs,
+              hint: 'Alpaca allows one websocket per account; a previous session may still be draining',
+            },
+            'live stream hit Alpaca connection limit; reconnecting after backoff',
+          );
+        } else {
+          this.log.error(
+            { err, attempt, backoffMs },
+            'live stream failed; reconnecting after backoff',
+          );
+        }
+        await abortableSleep(backoffMs, signal);
+      }
+    }
+    this.log.info('live ingest: stopped');
+  }
+
+  private async consumeStream(signal?: AbortSignal): Promise<void> {
+    const { provider, candleRepo, stateRepo, key, timeframe } = this.options;
+
+    // Heartbeat: during off-hours the stream is silent for long stretches. An
+    // occasional "still alive" log keeps the silence from looking like a hang.
+    // Runs at info level; bump LOG_LEVEL=warn to silence in production.
+    let lastBarAt = Date.now();
+    let lastLogAt = Date.now();
+    const heartbeat = setInterval(() => {
+      // Only log heartbeats during periods of silence — if a bar arrived within
+      // the last interval, the persist log already proves liveness.
+      if (Date.now() - lastLogAt < STREAM_HEARTBEAT_MS) return;
+      const idleSec = Math.round((Date.now() - lastBarAt) / 1000);
+      this.log.info({ idleSec }, 'live stream: heartbeat (connected, no new bars)');
+      lastLogAt = Date.now();
+    }, STREAM_HEARTBEAT_MS);
+    heartbeat.unref();
+
+    try {
+      for await (const candle of provider.streamLiveCandles({
+        symbol: key.symbol,
+        timeframe,
+        signal,
+      })) {
+        if (signal?.aborted) break;
+        // Streaming providers emit bars on close, but defend against edge cases.
+        if (candle.closeTime.getTime() >= Date.now()) continue;
+        await candleRepo.upsertMany([candle]);
+        await stateRepo.recordRange(key, candle.openTime, candle.openTime);
+        lastBarAt = Date.now();
+        lastLogAt = Date.now();
+        this.log.info(
+          { openTime: candle.openTime, close: candle.close },
+          'live stream: persisted candle',
+        );
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
   }
 
   async pollOnce(signal?: AbortSignal): Promise<PollResult> {
@@ -125,4 +212,12 @@ export function defaultPollIntervalMs(tf: Timeframe): number {
   const MIN_MS = 15_000;
   const MAX_MS = 5 * 60_000;
   return Math.min(Math.max(Math.floor(tf.milliseconds / 3), MIN_MS), MAX_MS);
+}
+
+function isAlpacaConnectionLimitError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    err.message.includes('alpaca ws error: code=406') &&
+    err.message.includes('connection limit exceeded')
+  );
 }

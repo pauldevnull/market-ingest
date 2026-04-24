@@ -11,7 +11,9 @@ export interface Provider {
 
   fetchCandles(params: FetchCandlesParams): AsyncIterable<Candle>;
   getEarliestAvailableTimestamp(symbol: string, timeframe: Timeframe): Promise<Date>;
+  supportsStreaming(timeframe: Timeframe): boolean;
   streamLiveCandles(params: StreamLiveCandlesParams): AsyncIterable<Candle>;
+  close?(): Promise<void>;
 }
 ```
 
@@ -32,9 +34,16 @@ Bounds the backfill. Different providers have different answers for the same (sy
 - **Yahoo daily and above** — back to IPO / listing date. Queried via a `chart(period1=1970-01-01)` call; the first returned candle's date is the answer.
 - **Alpaca** — IEX feed goes back to 2016-01-01. Hardcoded for the free tier.
 
-### `streamLiveCandles`
+### `streamLiveCandles` + `supportsStreaming` + `close`
 
-Reserved for WebSocket implementations. Currently throws `ProviderNotImplementedError` for both providers; the current live flow uses `LiveIngestJob.pollOnce()` built on `fetchCandles`. When we wire Alpaca's WebSocket feed this method will become the primary path for Alpaca; Yahoo will stay polling-only.
+`LiveIngestJob` checks `provider.supportsStreaming(timeframe)` once at startup and chooses between two modes:
+
+- **Streaming.** `for await (const candle of provider.streamLiveCandles(...))`. One bar per iteration; persist-on-closed-candle guard still applies. Disconnects surface as errors; the outer `run()` loop catches, backs off exponentially (1s → 30s), and reconnects naturally.
+- **Polling.** `LiveIngestJob.pollOnce()` runs on `max(15s, min(tf/3, 5min))` cadence.
+
+Providers with long-lived resources can also implement optional `close()`. The orchestrator awaits it during shutdown so sockets and other handles are released before process exit.
+
+Currently **AlpacaProvider** returns `true` for `1m` only; **YahooProvider** returns `false` always. Adding a streaming path for a new provider means implementing `streamLiveCandles` and updating `supportsStreaming`. If the provider owns a persistent connection, implement `close()` as well.
 
 ## Normalization invariants
 
@@ -63,14 +72,19 @@ These invariants are what allow candles from Yahoo, Alpaca, and any future provi
 
 ## Alpaca
 
-- **Transport:** direct REST via native `fetch`, no SDK. Endpoint is `/v2/stocks/{symbol}/bars`.
-- **Auth:** `APCA-API-KEY-ID` and `APCA-API-SECRET-KEY` headers. Credentials live in config; never logged.
+- **REST transport:** direct `fetch`, no SDK. Endpoint is `/v2/stocks/{symbol}/bars`.
+- **WebSocket transport:** native Node 22 `WebSocket` to `wss://stream.data.alpaca.markets/v2/{feed}`. Handshake is auth-via-first-message (`{action:"auth",...}`) then `{action:"subscribe",bars:[...]}`. Bars arrive on close (1-minute only on Alpaca's stream).
+- **One WS connection per account.** Alpaca's free tier rejects a second concurrent connection. `AlpacaWsClient` multiplexes multiple symbol subscriptions through a single socket, tracking subscribers per symbol and emitting per-symbol subscribe/unsubscribe frames as callers come and go.
+- **Shutdown behavior:** the provider closes that shared socket when the last subscriber leaves and during orchestrator shutdown. This avoids leaving a stale session around on normal Ctrl+C restarts.
+- **Auth:** `APCA-API-KEY-ID` and `APCA-API-SECRET-KEY` headers for REST; the same pair sent as the first WS message for streaming. Credentials live in config; never logged.
 - **History depth:** IEX feed starts 2016-01-01 on the free tier.
 - **Pagination:** `next_page_token` is forwarded as `?page_token=...` until the response returns `null`.
-- **Rate limits:** 200 req/min for market data on the free tier. Not yet enforced client-side; the retry logic would back off on 429.
+- **Rate limits:** 200 req/min for REST market data on the free tier. Not yet enforced client-side; retry logic will back off on 429.
 - **Feeds:**
   - `iex` (default) — single-exchange IEX data, free. Fine for demos and most portfolio-level analysis.
   - `sip` — full SIP data, paid subscription. Same code path; just set `ALPACA_FEED=sip`.
+- **Streaming timeframes:** `1m` only. Higher timeframes fall back to REST polling. Aggregating trade ticks into arbitrary bars is a roadmap item.
+- **Connection-cap logging:** if Alpaca returns WebSocket `406 connection limit exceeded`, the live loop logs that case explicitly with a hint that a previous session may still be draining, then retries with backoff.
 
 ## Adding a new provider
 

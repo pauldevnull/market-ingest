@@ -109,6 +109,11 @@ export class YahooProvider implements Provider {
     return first.date;
   }
 
+  supportsStreaming(_timeframe: Timeframe): boolean {
+    // Yahoo has no WebSocket feed; live data is REST polling only.
+    return false;
+  }
+
   streamLiveCandles(_params: StreamLiveCandlesParams): AsyncIterable<Candle> {
     throw new ProviderNotImplementedError(this.name, 'streamLiveCandles');
   }

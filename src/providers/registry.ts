@@ -3,6 +3,7 @@ import type { Logger } from '../logging/logger.js';
 
 import { AlpacaProvider } from './alpaca/alpaca-provider.js';
 import { AlpacaRestClient } from './alpaca/alpaca-rest-client.js';
+import { AlpacaWsClient } from './alpaca/alpaca-ws-client.js';
 import type { Provider } from './provider.js';
 import { YahooProvider } from './yahoo/yahoo-provider.js';
 
@@ -23,8 +24,12 @@ export function createProvider(options: CreateProviderOptions): Provider {
           'Alpaca provider requires credentials: set ALPACA_KEY_ID and ALPACA_SECRET_KEY',
         );
       }
-      const client = new AlpacaRestClient(options.alpaca);
-      return new AlpacaProvider(options.providerId, client, options.logger);
+      const creds = options.alpaca;
+      const restClient = new AlpacaRestClient(creds);
+      const wsLogger = options.logger.child({ component: 'alpaca-ws' });
+      return new AlpacaProvider(options.providerId, restClient, options.logger, {
+        createWsClient: () => new AlpacaWsClient(creds, wsLogger),
+      });
     }
   }
 }

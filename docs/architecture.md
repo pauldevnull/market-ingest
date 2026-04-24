@@ -45,13 +45,15 @@ Resumes from `findLatestOpenTime + 1 bucket`, or falls back to `provider.getEarl
 
 `BackfillJob` streams candles via `for await (const c of provider.fetchCandles(...))`, buffers to `BACKFILL_BATCH_SIZE`, upserts each batch, updates `ingestion_state.earliest_open_time` / `latest_open_time`, and marks `backfill_complete` at the end.
 
-### Phase 3 — Live polling
+### Phase 3 — Live ingestion
 
-After phases 1 and 2 complete for all series, the orchestrator launches one `LiveIngestJob.run(signal)` per series and `await Promise.all`s them. Each loop:
+After phases 1 and 2 complete for all series, the orchestrator launches one `LiveIngestJob.run(signal)` per series and `await Promise.all`s them. Each job picks one of two modes at startup based on `provider.supportsStreaming(timeframe)`:
 
-- Computes `pollIntervalMs = max(15s, min(tf/3, 5min))` at construction time.
-- On each iteration: determines the resume cursor (same logic as backfill, same window-drift handling), fetches recent candles, **filters out any candle whose `close_time >= now`** so unclosed buckets are never persisted, upserts the rest, updates `ingestion_state`.
-- Wraps each iteration in try/catch — transient provider failures are logged and retried on the next interval. Only an aborted signal stops the loop.
+**Streaming mode** — push-based. Currently active for Alpaca `1m` only (Yahoo has no WebSocket feed; Alpaca's bars stream is minute-only). The job consumes `provider.streamLiveCandles(...)` and persists each bar as it arrives. A **heartbeat log** fires every 60 seconds of silence so off-hours idleness doesn't look like a hang; it auto-suppresses when bars are flowing. On any stream error the job logs and reconnects with exponential backoff (1s → 30s cap), calling `streamLiveCandles` again — that re-runs the WebSocket handshake naturally. The `AlpacaWsClient` itself multiplexes subscriptions across symbols through a single socket (Alpaca's one-connection-per-account limit).
+
+**Polling mode** — the default for everything else. Poll interval is `max(15s, min(tf/3, 5min))` at construction time. On each tick the job determines the resume cursor (same logic as backfill, same window-drift handling), fetches recent candles, **filters out any candle whose `close_time >= now`** so unclosed buckets are never persisted, upserts the rest, and updates `ingestion_state`. Transient errors are logged and retried on the next tick.
+
+Both modes exit promptly on an aborted signal.
 
 ## Error handling
 

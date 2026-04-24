@@ -7,11 +7,12 @@ Built as a portfolio project to demonstrate clean backend architecture, data-pip
 ## Features
 
 - **Two providers, one interface.** Yahoo Finance (no API key) and Alpaca Markets (free tier) behind a uniform `Provider` contract. Adding a third is a single-file PR.
+- **WebSocket streaming for Alpaca 1m bars.** When the provider supports push-based delivery, the live job consumes `streamLiveCandles` directly; otherwise it falls back to REST polling. The multiplexer client keeps Alpaca's one-connection-per-account limit honest across multiple subscribed symbols.
 - **Full historical backfill** from the provider's earliest-available timestamp. Per-timeframe chunking (and pagination for Alpaca) is the provider's concern; the orchestrator just iterates.
 - **Idempotent writes.** Composite PK on `(provider_id, symbol, timeframe, open_time)` with `INSERT ... ON CONFLICT DO UPDATE`. Re-running is always safe.
 - **Gap detection and automatic refill.** Walks between consecutive stored candles, re-requests the bracketing range, upserts only the candles that actually fill a gap. Buckets the provider confirms are missing (weekends, holidays, exchange downtime) get recorded to `known_gaps` so they aren't re-requested forever.
 - **Resume-on-restart.** `ingestion_state` tracks progress per series; backfill picks up from the last stored `open_time`. If stored data is older than the provider's retention window, the cursor advances with a warning instead of crashing.
-- **Graceful shutdown.** SIGINT/SIGTERM aborts in-flight work cleanly. A second signal exits immediately.
+- **Graceful shutdown.** SIGINT/SIGTERM aborts in-flight work cleanly. A second signal exits immediately. For Alpaca streaming, the service also closes its single-account WebSocket on shutdown so a fast restart does not usually trip the provider's connection cap.
 - **Config validated at boot.** zod schema, bulleted error messages, no runtime surprises.
 - **Strict TypeScript** (ESM, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`), ESLint flat config, Prettier, Vitest.
 
@@ -142,26 +143,59 @@ All configuration is via environment variables, validated on boot. See [`.env.ex
 
 Edit `.env`. The service parses, validates, and fails fast on bad values.
 
-## Development
+## Scripts
+
+### Running the service
 
 ```bash
-npm run typecheck      # tsc --noEmit
-npm run lint           # eslint .
-npm run format         # prettier --write .
-npm run format:check   # prettier --check .
-npm test               # vitest run (requires Postgres + applied migrations)
-npm run test:watch     # vitest watch
-npm run build          # tsc -p tsconfig.build.json
-npm start              # node dist/index.js
+npm run dev               # Run via tsx (dev-friendly; no build required)
+npm run dev:watch         # tsx watch — restarts on source changes
+npm run build             # tsc -p tsconfig.build.json
+npm start                 # Run compiled dist/ (needs `npm run build` first)
+npm run start:build       # Build then run
 ```
 
-Integration tests hit the real Postgres started by `docker compose`. `vitest.config.ts` sets `fileParallelism: false` so the integration tests don't step on each other's TRUNCATEs.
+### Database utilities
+
+All destructive scripts (`delete`, `reset-db`) run as a preview by default and require `--yes` to actually mutate data.
+
+```bash
+npm run migrate                         # Apply pending SQL migrations
+npm run health                          # One-screen summary of every series
+npm run count   -- <SYM> <TF>           # Per-provider detail for one series
+npm run recent  -- <SYM> <TF> [N]       # Last N candles (default 10, max 1000)
+npm run gaps    -- <SYM> <TF> [PROV]    # Missing buckets the scanner would refill
+npm run delete  -- <SYM> <TF> [--yes]   # Wipe one series
+npm run reset-db [-- --yes]             # Truncate all data tables
+```
+
+The `--` separates npm's own args from args passed to the script.
+
+### Code quality
+
+```bash
+npm run typecheck         # tsc --noEmit
+npm run lint              # eslint .
+npm run lint:fix          # eslint . --fix
+npm run format            # prettier --write .
+npm run format:check      # prettier --check .
+```
+
+### Tests
+
+```bash
+npm test                  # vitest run (requires Postgres + applied migrations)
+npm run test:watch        # vitest watch
+```
+
+Integration tests hit the real Postgres started by `docker compose`. `vitest.config.ts` sets `fileParallelism: false` so the integration tests don't step on each other's TRUNCATEs. If tests fail with a cryptic `Cannot read properties of undefined (reading 'config')`, clear the Vite cache: `rm -rf node_modules/.vite node_modules/.vitest`.
 
 ## Troubleshooting
 
 - **`Cannot read properties of undefined (reading 'config')` from vitest** — stale Vite transform cache. `rm -rf node_modules/.vite node_modules/.vitest && npm test`.
 - **Migration fails with FK violation on `providers`** — you're upgrading from a pre-0003 snapshot that had a `binance` seed. Migration `0003_provider_seed.sql` renames it to `yahoo` safely; just run `npm run migrate`.
 - **Alpaca returns 401** — check `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`. Paper-trading keys work for IEX market data.
+- **Alpaca returns WebSocket `406 connection limit exceeded`** — Alpaca allows one bars-stream connection per account. The service now closes that socket during shutdown, but a very fast restart can still briefly race a server-side drain. Wait a few seconds and retry; the live loop also logs this case explicitly and backs off automatically.
 - **Yahoo returns "1m data not available"** — Yahoo caps 1m history at roughly 7 days. The service detects when stored data predates the provider's window and advances the cursor with a warning.
 - **Docker Desktop pipe error on Windows** — Docker Desktop isn't running. Start it.
 
@@ -171,7 +205,7 @@ Honest about what this is not:
 
 - **Yahoo is unofficial.** Endpoints can change without notice; breakage is usually patched upstream in `yahoo-finance2`.
 - **No market-calendar awareness.** Live polling fires every interval regardless of market hours. Wasted calls, not incorrect behavior.
-- **No WebSocket streaming.** `Provider.streamLiveCandles` is reserved for this; polling is the current implementation. Alpaca's WS feed would be the natural next step.
+- **WebSocket streaming is Alpaca 1m only.** 5m/15m/1h/1d on Alpaca and all Yahoo timeframes stay on REST polling (Yahoo has no WebSocket feed; Alpaca's bars stream is minute-only). Aggregating trade ticks into higher-timeframe bars is a roadmap item.
 - **Single-process.** Two instances pointing at the same DB would race on `ingestion_state.last_live_tick_at`. For horizontal scaling, add advisory locks or a simple worker-partitioning scheme.
 - **Cross-DST gap detection edge case.** The step-based enumeration in `findGaps` may overshoot the real bucket across a DST transition for stock data. Rare; a market-calendar-aware provider method would fix it.
 

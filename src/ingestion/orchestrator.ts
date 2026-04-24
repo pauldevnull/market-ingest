@@ -43,87 +43,91 @@ export async function runOrchestrator(
     'orchestrator: starting',
   );
 
-  for (const symbol of config.symbols) {
-    for (const timeframe of config.timeframes) {
-      if (signal?.aborted) {
-        logger.info('orchestrator: aborted before series');
-        return;
-      }
-      const key: SeriesKey = {
-        providerId,
-        symbol,
-        timeframe: timeframe.code,
-      };
+  try {
+    for (const symbol of config.symbols) {
+      for (const timeframe of config.timeframes) {
+        if (signal?.aborted) {
+          logger.info('orchestrator: aborted before series');
+          return;
+        }
+        const key: SeriesKey = {
+          providerId,
+          symbol,
+          timeframe: timeframe.code,
+        };
 
-      // Gap scan first — fills holes in previously-stored data before backfill
-      // extends the range forward. For a fresh series this is a no-op.
-      try {
-        const scanner = new GapScanner({
-          provider,
-          candleRepo,
-          knownGapRepo,
-          key,
-          timeframe,
-          logger,
-        });
-        await scanner.scanAndFill(signal);
-      } catch (err) {
-        logger.error(
-          { err, symbol, timeframe: timeframe.code },
-          'orchestrator: gap scan failed; continuing to backfill',
-        );
-      }
+        // Gap scan first: fill holes in previously-stored data before backfill
+        // extends the range forward. For a fresh series this is a no-op.
+        try {
+          const scanner = new GapScanner({
+            provider,
+            candleRepo,
+            knownGapRepo,
+            key,
+            timeframe,
+            logger,
+          });
+          await scanner.scanAndFill(signal);
+        } catch (err) {
+          logger.error(
+            { err, symbol, timeframe: timeframe.code },
+            'orchestrator: gap scan failed; continuing to backfill',
+          );
+        }
 
-      try {
-        await new BackfillJob({
+        try {
+          await new BackfillJob({
+            provider,
+            candleRepo,
+            stateRepo,
+            key,
+            timeframe,
+            batchSize: config.backfillBatchSize,
+            logger,
+          }).run(signal);
+        } catch (err) {
+          logger.error(
+            { err, symbol, timeframe: timeframe.code },
+            'orchestrator: backfill job failed; continuing with next',
+          );
+        }
+      }
+    }
+
+    logger.info('orchestrator: backfill + gap scan phase complete');
+
+    if (signal?.aborted) {
+      logger.info('orchestrator: aborted before live phase');
+      return;
+    }
+
+    // Phase 3: live polling. One loop per series, concurrent. Each loop
+    // survives transient provider errors and exits cleanly on abort.
+    logger.info('orchestrator: entering live phase');
+    const liveJobs: Promise<void>[] = [];
+    for (const symbol of config.symbols) {
+      for (const timeframe of config.timeframes) {
+        const key: SeriesKey = {
+          providerId,
+          symbol,
+          timeframe: timeframe.code,
+        };
+        const job = new LiveIngestJob({
           provider,
           candleRepo,
           stateRepo,
           key,
           timeframe,
-          batchSize: config.backfillBatchSize,
+          pollIntervalMs: defaultPollIntervalMs(timeframe),
           logger,
-        }).run(signal);
-      } catch (err) {
-        logger.error(
-          { err, symbol, timeframe: timeframe.code },
-          'orchestrator: backfill job failed; continuing with next',
-        );
+        });
+        liveJobs.push(job.run(signal));
       }
     }
+
+    await Promise.all(liveJobs);
+    logger.info('orchestrator: all live loops exited');
+  } finally {
+    await provider.close?.();
   }
-
-  logger.info('orchestrator: backfill + gap scan phase complete');
-
-  if (signal?.aborted) {
-    logger.info('orchestrator: aborted before live phase');
-    return;
-  }
-
-  // Phase 3: live polling. One loop per series, concurrent. Each loop
-  // survives transient provider errors and exits cleanly on abort.
-  logger.info('orchestrator: entering live phase');
-  const liveJobs: Promise<void>[] = [];
-  for (const symbol of config.symbols) {
-    for (const timeframe of config.timeframes) {
-      const key: SeriesKey = {
-        providerId,
-        symbol,
-        timeframe: timeframe.code,
-      };
-      const job = new LiveIngestJob({
-        provider,
-        candleRepo,
-        stateRepo,
-        key,
-        timeframe,
-        pollIntervalMs: defaultPollIntervalMs(timeframe),
-        logger,
-      });
-      liveJobs.push(job.run(signal));
-    }
-  }
-
-  await Promise.all(liveJobs);
-  logger.info('orchestrator: all live loops exited');
 }
