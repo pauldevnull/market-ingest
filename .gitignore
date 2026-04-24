@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+.nyc_output/
+
+# Tool caches
+.eslintcache
+.prettiercache
+
+# Environment files — never commit; use .env.example as the template
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# IDE / editor
+.vscode/
+.idea/
+.vs/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Claude Code — personal permissions / local state.
+# If you later add project-wide agents, commands, hooks, or skills,
+# un-ignore them selectively, e.g.:
+#   !.claude/agents/
+#   !.claude/commands/
+.claude/
+
+# Local docker-compose overrides
+docker-compose.override.yml
